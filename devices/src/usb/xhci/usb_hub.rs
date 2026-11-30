@@ -11,7 +11,6 @@ use sync::Mutex;
 use thiserror::Error;
 use usb_util::DeviceSpeed;
 
-use super::event_ring::Error as EventRingError;
 use super::interrupter::Error as InterrupterError;
 use super::interrupter::Interrupter;
 use super::xhci_backend_device::BackendType;
@@ -20,8 +19,12 @@ use super::xhci_regs::XhciRegs;
 use super::xhci_regs::MAX_PORTS;
 use super::xhci_regs::PORTSC_CONNECT_STATUS_CHANGE;
 use super::xhci_regs::PORTSC_CURRENT_CONNECT_STATUS;
+use super::xhci_regs::PORTSC_PLS_POLLING;
+use super::xhci_regs::PORTSC_PLS_RXDETECT;
+use super::xhci_regs::PORTSC_PLS_U0;
 use super::xhci_regs::PORTSC_PORT_ENABLED;
-use super::xhci_regs::PORTSC_PORT_ENABLED_DISABLED_CHANGE;
+use super::xhci_regs::PORTSC_PORT_LINK_STATE_MASK;
+use super::xhci_regs::PORTSC_PORT_LINK_STATE_SHIFT;
 use super::xhci_regs::PORTSC_PORT_SPEED_MASK;
 use super::xhci_regs::PORTSC_PORT_SPEED_SHIFT;
 use super::xhci_regs::PORTSC_RESET_VALUE;
@@ -29,7 +32,6 @@ use super::xhci_regs::USB2_PORTS_END;
 use super::xhci_regs::USB2_PORTS_START;
 use super::xhci_regs::USB3_PORTS_END;
 use super::xhci_regs::USB3_PORTS_START;
-use super::xhci_regs::USB_STS_PORT_CHANGE_DETECT;
 use crate::register_space::Register;
 use crate::usb::backend::device::BackendDeviceType;
 
@@ -63,12 +65,17 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+const PORT_CONNECTION_STATUS: u32 = PORTSC_CURRENT_CONNECT_STATUS
+    | PORTSC_CONNECT_STATUS_CHANGE
+    | PORTSC_PORT_ENABLED
+    | PORTSC_PORT_LINK_STATE_MASK
+    | PORTSC_PORT_SPEED_MASK;
+
 /// A port on usb hub. It could have a device connected to it.
 pub struct UsbPort {
     ty: BackendType,
     port_id: u8,
     portsc: Register<u32>,
-    usbsts: Register<u32>,
     interrupter: Arc<Mutex<Interrupter>>,
     backend_device: Mutex<Option<Arc<Mutex<BackendDeviceType>>>>,
 }
@@ -79,14 +86,12 @@ impl UsbPort {
         ty: BackendType,
         port_id: u8,
         portsc: Register<u32>,
-        usbsts: Register<u32>,
         interrupter: Arc<Mutex<Interrupter>>,
     ) -> UsbPort {
         UsbPort {
             ty,
             port_id,
             portsc,
-            usbsts,
             interrupter,
             backend_device: Mutex::new(None),
         }
@@ -107,7 +112,6 @@ impl UsbPort {
             }
         };
         info!("usb_hub: device detached from port {}", self.port_id);
-        self.portsc.clear_bits(PORTSC_PORT_SPEED_MASK);
         self.send_device_disconnected_event()
             .map_err(|reason| Error::Detach {
                 port_id: self.port_id,
@@ -129,12 +133,10 @@ impl UsbPort {
         // read PLS = RxDetect again, not whatever link state the driver last wrote -- and then
         // re-announces whatever is still plugged in.
         let device = self.backend_device().clone();
-        self.portsc.clear_bits(!0u32);
-        self.portsc.set_bits(PORTSC_RESET_VALUE);
+        self.portsc.set_value(PORTSC_RESET_VALUE);
         if let Some(device) = device {
             let speed = device.lock().get_speed();
-            self.set_speed_bits(speed);
-            self.send_device_connected_event()?;
+            self.send_device_connected_event(speed)?;
         }
         Ok(())
     }
@@ -148,13 +150,14 @@ impl UsbPort {
         let mut locked = self.backend_device();
         assert!(locked.is_none());
         *locked = Some(device);
-        self.set_speed_bits(speed);
-        self.send_device_connected_event()
+        self.send_device_connected_event(speed)
     }
 
-    // Speed mappings from xHCI spec 7.2.2.1.1 ("Default Speed ID Mapping").
-    fn set_speed_bits(&self, speed: Option<DeviceSpeed>) {
-        self.portsc.clear_bits(PORTSC_PORT_SPEED_MASK);
+    fn send_device_connected_event(
+        &self,
+        speed: Option<DeviceSpeed>,
+    ) -> std::result::Result<(), InterrupterError> {
+        // Default speed ID mapping in xHCI 7.2.2.1.1.
         let speed_id: u32 = match speed {
             None => 0,
             Some(DeviceSpeed::Full) => 1,
@@ -163,54 +166,30 @@ impl UsbPort {
             Some(DeviceSpeed::Super) => 4,
             Some(DeviceSpeed::SuperPlus) => 5,
         };
-        self.portsc.set_bits(speed_id << PORTSC_PORT_SPEED_SHIFT);
-    }
-
-    /// Inform the guest kernel there is device connected to this port. It combines first few steps
-    /// of USB device initialization process in xHCI spec 4.3.
-    pub fn send_device_connected_event(&self) -> std::result::Result<(), InterrupterError> {
-        // xHCI spec 4.3.
-        self.portsc.set_bits(
+        // A USB 2 port is enabled by the guest's port reset. A USB 3 port
+        // reaches U0 and enables as part of link training.
+        let (link, enabled) = match self.ty {
+            BackendType::Usb2 => (PORTSC_PLS_POLLING, 0),
+            BackendType::Usb3 => (PORTSC_PLS_U0, PORTSC_PORT_ENABLED),
+        };
+        self.portsc.replace_bits(
+            PORT_CONNECTION_STATUS,
             PORTSC_CURRENT_CONNECT_STATUS
-                | PORTSC_PORT_ENABLED
                 | PORTSC_CONNECT_STATUS_CHANGE
-                | PORTSC_PORT_ENABLED_DISABLED_CHANGE,
+                | enabled
+                | (link << PORTSC_PORT_LINK_STATE_SHIFT)
+                | (speed_id << PORTSC_PORT_SPEED_SHIFT),
         );
-        self.usbsts.set_bits(USB_STS_PORT_CHANGE_DETECT);
-        self.post_port_change()
+        self.interrupter.lock().port_status_changed(self.port_id)
     }
 
     /// Inform the guest kernel that device has been detached.
-    pub fn send_device_disconnected_event(&self) -> std::result::Result<(), InterrupterError> {
-        // xHCI spec 4.3.
-        self.portsc
-            .set_bits(PORTSC_CONNECT_STATUS_CHANGE | PORTSC_PORT_ENABLED_DISABLED_CHANGE);
-        self.portsc.clear_bits(PORTSC_CURRENT_CONNECT_STATUS);
-        self.usbsts.set_bits(USB_STS_PORT_CHANGE_DETECT);
-        self.post_port_change()
-    }
-
-    /// Post the Port Status Change Event for a change already recorded in PORTSC.
-    ///
-    /// A device plugged in before the guest has set up its event ring is not an error: the
-    /// change bits stay set in PORTSC and USBSTS.PCD, and every xHCI driver reads them when it
-    /// brings the root hub up, exactly as for a device present at power-on. Failing the attach
-    /// here used to take the whole controller down.
-    fn post_port_change(&self) -> std::result::Result<(), InterrupterError> {
-        match self
-            .interrupter
-            .lock()
-            .send_port_status_change_trb(self.port_id)
-        {
-            Err(InterrupterError::AddEvent(EventRingError::Uninitialized)) => {
-                info!(
-                    "usb_hub: port {} changed before the guest set up its event ring; the change waits in PORTSC",
-                    self.port_id
-                );
-                Ok(())
-            }
-            other => other,
-        }
+    fn send_device_disconnected_event(&self) -> std::result::Result<(), InterrupterError> {
+        self.portsc.replace_bits(
+            PORT_CONNECTION_STATUS,
+            PORTSC_CONNECT_STATUS_CHANGE | (PORTSC_PLS_RXDETECT << PORTSC_PORT_LINK_STATE_SHIFT),
+        );
+        self.interrupter.lock().port_status_changed(self.port_id)
     }
 }
 
@@ -231,7 +210,6 @@ impl UsbHub {
                 BackendType::Usb2,
                 i + 1,
                 regs.portsc[i as usize].clone(),
-                regs.usbsts.clone(),
                 interrupter.clone(),
             )));
         }
@@ -241,7 +219,6 @@ impl UsbHub {
                 BackendType::Usb3,
                 i + 1,
                 regs.portsc[i as usize].clone(),
-                regs.usbsts.clone(),
                 interrupter.clone(),
             )));
         }
@@ -291,6 +268,40 @@ impl UsbHub {
         match self.get_port(port_id) {
             Some(port) => port.detach(),
             None => Err(Error::NoSuchPort(port_id)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base::pagesize;
+    use base::Event;
+    use vm_memory::GuestAddress;
+    use vm_memory::GuestMemory;
+
+    use super::*;
+    use crate::usb::xhci::xhci_regs::init_xhci_mmio_space_and_regs;
+
+    #[test]
+    fn port_status_reports_usb2_and_usb3_hotplug() {
+        let (_mmio, regs) = init_xhci_mmio_space_and_regs();
+        let mem = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
+        let interrupter = Arc::new(Mutex::new(
+            Interrupter::new(mem, Event::new().unwrap(), &regs).unwrap(),
+        ));
+        let hub = UsbHub::new(&regs, interrupter);
+        let usb2 = hub.get_port(USB2_PORTS_START + 1).unwrap();
+        let usb3 = hub.get_port(USB3_PORTS_START + 1).unwrap();
+
+        for (port, speed, connected_status) in [
+            (&usb2, DeviceSpeed::High, 0x0002_0ee1),
+            (&usb3, DeviceSpeed::Super, 0x0002_1203),
+        ] {
+            port.send_device_connected_event(Some(speed)).unwrap();
+            assert_eq!(port.portsc.get_value(), connected_status);
+
+            port.send_device_disconnected_event().unwrap();
+            assert_eq!(port.portsc.get_value(), 0x0002_02a0);
         }
     }
 }

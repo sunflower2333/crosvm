@@ -427,7 +427,7 @@ impl Xhci {
             value |= PORTSC_PORT_LINK_STATE_CHANGE;
             self.interrupter
                 .lock()
-                .send_port_status_change_trb(port_id)
+                .port_status_changed(port_id)
                 .map_err(Error::SendInterrupt)?;
         }
         // xHCI spec 4.19.5.
@@ -451,7 +451,7 @@ impl Xhci {
             }
             self.interrupter
                 .lock()
-                .send_port_status_change_trb(port_id)
+                .port_status_changed(port_id)
                 .map_err(Error::SendInterrupt)?;
         }
         Ok(value)

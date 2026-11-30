@@ -369,6 +369,12 @@ impl<T: RegisterValue> Register<T> {
     pub fn clear_bits(&self, mask: T) {
         self.lock().value.clear_bits(mask);
     }
+
+    /// Replace a group of bits together so readers see one register state.
+    pub fn replace_bits(&self, mask: T, value: T) {
+        let mut locked = self.lock();
+        locked.value = (locked.value & !mask) | (value & mask);
+    }
 }
 
 #[macro_export]

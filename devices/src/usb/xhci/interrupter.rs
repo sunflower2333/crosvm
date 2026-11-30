@@ -30,6 +30,7 @@ use super::xhci_regs::XhciRegs;
 use super::xhci_regs::ERDP_EVENT_HANDLER_BUSY;
 use super::xhci_regs::IMAN_INTERRUPT_PENDING;
 use super::xhci_regs::USB_STS_EVENT_INTERRUPT;
+use super::xhci_regs::USB_STS_PORT_CHANGE_DETECT;
 use crate::register_space::Register;
 
 #[sorted]
@@ -171,8 +172,9 @@ impl Interrupter {
         }
     }
 
-    /// Send port status change trb for port.
-    pub fn send_port_status_change_trb(&mut self, port_id: u8) -> Result<()> {
+    /// Notify the guest of a port change that the caller has recorded in PORTSC.
+    pub fn port_status_changed(&mut self, port_id: u8) -> Result<()> {
+        self.usbsts.set_bits(USB_STS_PORT_CHANGE_DETECT);
         let mut trb = Trb::new();
         let psctrb = trb
             .cast_mut::<PortStatusChangeEventTrb>()
@@ -180,7 +182,11 @@ impl Interrupter {
         psctrb.set_port_id(port_id);
         psctrb.set_completion_code(TrbCompletionCode::Success);
         psctrb.set_trb_type(TrbType::PortStatusChangeEvent);
-        self.add_event(trb)
+        match self.add_event(trb) {
+            // Until the guest configures the event ring, the change stays in PORTSC and USBSTS.
+            Err(Error::AddEvent(EventRingError::Uninitialized)) => Ok(()),
+            result => result,
+        }
     }
 
     /// Send command completion trb.
@@ -358,12 +364,13 @@ mod tests {
     fn no_moderation_interrupts_every_event() {
         let (mut intr, irq) = interrupter();
         intr.set_moderation(0, 0).unwrap();
-        intr.send_port_status_change_trb(1).unwrap();
+        intr.port_status_changed(1).unwrap();
         assert!(signaled(&irq));
+        assert_ne!(intr.usbsts.get_value() & USB_STS_PORT_CHANGE_DETECT, 0);
         // Guest consumes the event and clears EHB.
         intr.set_event_ring_dequeue_pointer(GuestAddress(SEGMENT_BASE + TRB_SIZE), false)
             .unwrap();
-        intr.send_port_status_change_trb(2).unwrap();
+        intr.port_status_changed(2).unwrap();
         assert!(signaled(&irq));
     }
 
@@ -373,13 +380,13 @@ mod tests {
         // Counter 0 lets the first event interrupt at once; the interrupt then opens an
         // 8 ms window (32000 * 250 ns) for everything after it.
         intr.set_moderation(32000, 0).unwrap();
-        intr.send_port_status_change_trb(1).unwrap();
+        intr.port_status_changed(1).unwrap();
         assert!(signaled(&irq));
 
         // Guest handles that event, clears EHB, and a second event lands inside the window.
         intr.set_event_ring_dequeue_pointer(GuestAddress(SEGMENT_BASE + TRB_SIZE), false)
             .unwrap();
-        intr.send_port_status_change_trb(2).unwrap();
+        intr.port_status_changed(2).unwrap();
         assert!(intr.moderation_timer_armed, "window must arm the timer");
         assert!(
             !matches!(
@@ -404,12 +411,12 @@ mod tests {
     fn many_events_in_one_window_arm_the_timer_once() {
         let (mut intr, irq) = interrupter();
         intr.set_moderation(32000, 0).unwrap();
-        intr.send_port_status_change_trb(1).unwrap();
+        intr.port_status_changed(1).unwrap();
         assert!(signaled(&irq));
         intr.set_event_ring_dequeue_pointer(GuestAddress(SEGMENT_BASE + TRB_SIZE), false)
             .unwrap();
         for port in 2..6 {
-            intr.send_port_status_change_trb(port).unwrap();
+            intr.port_status_changed(port).unwrap();
         }
         assert!(intr.moderation_timer_armed);
         thread::sleep(Duration::from_millis(12));
@@ -421,12 +428,12 @@ mod tests {
     fn reset_returns_event_ring_to_uninitialized() {
         let (mut intr, irq) = interrupter();
         intr.set_moderation(32000, 0).unwrap();
-        intr.send_port_status_change_trb(1).unwrap();
+        intr.port_status_changed(1).unwrap();
         assert!(signaled(&irq));
         // A second event inside the window: the ring holds it and the timer is armed.
         intr.set_event_ring_dequeue_pointer(GuestAddress(SEGMENT_BASE + TRB_SIZE), false)
             .unwrap();
-        intr.send_port_status_change_trb(2).unwrap();
+        intr.port_status_changed(2).unwrap();
         assert!(!intr.event_ring_is_empty());
         assert!(intr.moderation_timer_armed);
 
@@ -437,13 +444,10 @@ mod tests {
         assert!(!intr.enabled);
         assert!(!intr.event_handler_busy);
         assert_eq!(intr.moderation_interval, 4000);
-        assert!(
-            matches!(
-                intr.send_port_status_change_trb(3),
-                Err(Error::AddEvent(EventRingError::Uninitialized))
-            ),
-            "an event after reset must find no event ring, as before the guest set one up"
-        );
+        intr.usbsts.clear_bits(USB_STS_PORT_CHANGE_DETECT);
+        intr.port_status_changed(3).unwrap();
+        assert_ne!(intr.usbsts.get_value() & USB_STS_PORT_CHANGE_DETECT, 0);
+        assert!(intr.event_ring_is_empty());
         assert!(
             !matches!(
                 irq.wait_timeout(Duration::from_millis(20)).unwrap(),
@@ -459,14 +463,13 @@ mod tests {
         intr.set_event_ring_dequeue_pointer(GuestAddress(SEGMENT_BASE), false)
             .unwrap();
         intr.set_enabled(true).unwrap();
-        intr.send_port_status_change_trb(3).unwrap();
+        intr.port_status_changed(3).unwrap();
         assert!(signaled(&irq));
     }
 
     /// A completion that reaches the interrupter after a reset -- a transfer ring parks before
     /// its event is written, so a reset can slip in between -- has no ring to go to and is
-    /// dropped; it must not fail the controller. A port change keeps failing here: the hub
-    /// handles that one itself.
+    /// dropped. The controller can still report a pending port change through USBSTS.
     #[test]
     fn completion_events_without_an_event_ring_are_dropped() {
         let (mut intr, irq) = interrupter();
@@ -476,10 +479,9 @@ mod tests {
             .unwrap();
         intr.send_command_completion_trb(TrbCompletionCode::Success, 1, GuestAddress(0x2000))
             .unwrap();
-        assert!(matches!(
-            intr.send_port_status_change_trb(1),
-            Err(Error::AddEvent(EventRingError::Uninitialized))
-        ));
+        assert_eq!(intr.usbsts.get_value() & USB_STS_PORT_CHANGE_DETECT, 0);
+        intr.port_status_changed(1).unwrap();
+        assert_ne!(intr.usbsts.get_value() & USB_STS_PORT_CHANGE_DETECT, 0);
         assert!(intr.event_ring_is_empty());
         assert!(
             !matches!(

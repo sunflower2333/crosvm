@@ -77,6 +77,8 @@ pub const PORTSC_WARM_RESET_CHANGE: u32 = 1u32 << 19;
 pub const PORTSC_PLS_U0: u32 = 0;
 /// PLS value for RxDetect, what a port with nothing attached reports, see spec 4.19.1.
 pub const PORTSC_PLS_RXDETECT: u32 = 5;
+/// Port link state for an attached USB 2 device awaiting port reset.
+pub const PORTSC_PLS_POLLING: u32 = 7;
 /// Port link state U3 (suspended), see spec 5.4.8.
 pub const PORTSC_PLS_U3: u32 = 3;
 /// Port link state Resume (USB2 resume signalling in progress), see spec 5.4.8.
@@ -93,8 +95,6 @@ pub const PORTSC_PORT_SPEED_MASK: u32 = 0x00003C00;
 pub const PORTSC_PORT_SPEED_SHIFT: u32 = 10;
 /// Bitmask for portsc register, see spec 5.4.8.
 pub const PORTSC_CONNECT_STATUS_CHANGE: u32 = 1u32 << 17;
-/// Bitmask for portsc register, see spec 5.4.8.
-pub const PORTSC_PORT_ENABLED_DISABLED_CHANGE: u32 = 1u32 << 18;
 /// Bitmask for portsc register, see spec 5.4.8.
 pub const PORTSC_PORT_RESET_CHANGE: u32 = 1u32 << 21;
 /// Bitmask for portsc register, see spec 5.4.8.
