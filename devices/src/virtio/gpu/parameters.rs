@@ -38,6 +38,23 @@ mod serde_capset_mask {
     }
 }
 
+fn deserialize_vram_limit<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    // gfxstream converts positive MiB limits to uint64_t bytes with a left shift by 20.
+    const MAX_VRAM_LIMIT_MB: i64 = (u64::MAX >> 20) as i64;
+    let limit = Option::<i64>::deserialize(deserializer)?;
+    if let Some(limit) = limit {
+        if !(-1..=MAX_VRAM_LIMIT_MB).contains(&limit) {
+            return Err(serde::de::Error::custom(format!(
+                "vram-limit must be between -1 and {} MiB",
+                MAX_VRAM_LIMIT_MB
+            )));
+        }
+    }
+    Ok(limit)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioDeviceMode {
     #[serde(rename = "per-surface")]
@@ -108,6 +125,7 @@ pub struct GpuParameters {
     //   vram-limit=<MB>: N>0 = cap; 0 = unmetered; -1 = explicitly unlimited (still counts as
     //   "defined", which enables fusion routing together with a --pre-alloc gfx pool).
     // Not exported when udmabuf=true: in guest-alloc mode the pool itself is the cap.
+    #[serde(deserialize_with = "deserialize_vram_limit")]
     pub vram_limit: Option<i64>,
     // Allocations at least this large are rounded and collapsed into 2 MiB folios before gfxstream
     // creates the udmabuf imported by the host Vulkan driver. 0 means every allocation.
@@ -190,6 +208,49 @@ mod tests {
     use serde_json::*;
 
     use super::*;
+
+    #[test]
+    fn vram_limit_valid_cli_and_json() {
+        let unset: GpuParameters = serde_keyvalue::from_key_values("").unwrap();
+        assert_eq!(unset.vram_limit, None);
+        assert_eq!(from_str::<GpuParameters>("{}").unwrap().vram_limit, None);
+        assert_eq!(
+            from_str::<GpuParameters>(r#"{"vram-limit":null}"#)
+                .unwrap()
+                .vram_limit,
+            None
+        );
+
+        for limit in [-1, 0, 1, 2048, 17_592_186_044_415_i64] {
+            let cli: GpuParameters =
+                serde_keyvalue::from_key_values(&format!("vram-limit={limit}")).unwrap();
+            let json: GpuParameters = from_str(&format!(r#"{{"vram-limit":{limit}}}"#)).unwrap();
+            assert_eq!(cli.vram_limit, Some(limit));
+            assert_eq!(json.vram_limit, Some(limit));
+        }
+    }
+
+    #[test]
+    fn vram_limit_invalid_cli_and_json() {
+        for limit in [
+            "-2",
+            "-9223372036854775808",
+            "17592186044416",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            assert!(
+                serde_keyvalue::from_key_values::<GpuParameters>(&format!("vram-limit={limit}"))
+                    .is_err(),
+                "CLI accepted vram-limit={limit}"
+            );
+            assert!(
+                from_str::<GpuParameters>(&format!(r#"{{"vram-limit":{limit}}}"#)).is_err(),
+                "JSON accepted vram-limit={limit}"
+            );
+        }
+    }
 
     #[test]
     fn capset_mask_serialize_deserialize() {
