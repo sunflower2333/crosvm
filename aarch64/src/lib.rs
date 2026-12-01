@@ -691,13 +691,14 @@ struct PoolSpec {
 /// fit". The guest pool is the opposite: it is the VM's VRAM, it is sized deliberately, and it is
 /// already in anyone's budget, so it stays additive unless asked otherwise.
 fn pool_specs() -> Vec<PoolSpec> {
-    let mb = |name: &str| -> u64 {
+    const BYTES_PER_MB: u64 = 1 << 20;
+    let mb_value = |name: &str| -> Option<u64> {
         std::env::var(name)
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-            << 20
+            .and_then(|v| v.checked_mul(BYTES_PER_MB))
     };
+    let mb = |name: &str| -> u64 { mb_value(name).unwrap_or(0) };
     let mut out = Vec::new();
 
     let gfx = mb("NCTX_GFX_POOL_MB");
@@ -716,11 +717,7 @@ fn pool_specs() -> Vec<PoolSpec> {
 
     let guest = mb("NCTX_GFX_GUEST_POOL_MB");
     if guest != 0 {
-        let prealloc = std::env::var("NCTX_GFX_GUEST_POOL_PREALLOC_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .map(|v| v << 20)
-            .unwrap_or(guest);
+        let prealloc = mb_value("NCTX_GFX_GUEST_POOL_PREALLOC_MB").unwrap_or(guest);
         out.push(PoolSpec {
             name: "gpu_guest",
             size: guest,
