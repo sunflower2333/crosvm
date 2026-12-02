@@ -376,13 +376,24 @@ impl<'a> GpuDisplayFramebuffer<'a> {
         let source_row_bytes = pixels.saturating_mul(source_bpp);
         let target_row_bytes = pixels.saturating_mul(dst_bpp);
         let rows = (frame.height as usize).min(dst_rows);
+        let Damage::Full = frame.damage;
+        // When source and sink have the same layout and stride, the whole frame is one
+        // contiguous copy. Avoid visiting every row and taking a sub-slice for the common
+        // full-size Android RGBA buffer path; padded or converted frames retain the checked
+        // row-by-row loop below.
+        if direct && src_stride == dst_stride && source_row_bytes == target_row_bytes {
+            let bytes = rows.saturating_mul(dst_stride);
+            if bytes <= frame.bytes.len() && bytes <= dst.size() {
+                dst.copy_from(&frame.bytes[..bytes]);
+                return;
+            }
+        }
         let mut converted = if convertible && !direct {
             vec![0; target_row_bytes]
         } else {
             Vec::new()
         };
 
-        let Damage::Full = frame.damage;
         for row in 0..rows {
             let source_offset = row.saturating_mul(src_stride);
             let Some(source_end) = source_offset.checked_add(source_row_bytes) else {
@@ -1372,5 +1383,28 @@ mod tests {
                 13, 16, 0xee, 0xee, 0xee, 0xee,
             ]
         );
+    }
+
+    #[test]
+    fn framebuffer_copy_direct_equal_stride_preserves_full_frame() {
+        let source = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut target = [0xee; 8];
+        {
+            let framebuffer = GpuDisplayFramebuffer::new(
+                VolatileSlice::new(&mut target),
+                8,
+                4,
+                DRM_FORMAT_XRGB8888,
+            );
+            framebuffer.copy_from_frame(&ScanoutFrame {
+                bytes: &source,
+                stride: 8,
+                width: 2,
+                height: 1,
+                fourcc: DRM_FORMAT_ARGB8888,
+                damage: Damage::Full,
+            });
+        }
+        assert_eq!(target, source);
     }
 }
