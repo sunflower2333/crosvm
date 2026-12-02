@@ -381,7 +381,14 @@ impl<'a> GpuDisplayFramebuffer<'a> {
         // contiguous copy. Avoid visiting every row and taking a sub-slice for the common
         // full-size Android RGBA buffer path; padded or converted frames retain the checked
         // row-by-row loop below.
-        if direct && src_stride == dst_stride && source_row_bytes == target_row_bytes {
+        if direct
+            && src_stride == dst_stride
+            && source_row_bytes == target_row_bytes
+            // A single memcpy is valid only for a tightly packed frame. With row padding,
+            // copying rows * stride would also copy each source row's padding into the target.
+            && source_row_bytes == src_stride
+            && target_row_bytes == dst_stride
+        {
             let bytes = rows.saturating_mul(dst_stride);
             if bytes <= frame.bytes.len() && bytes <= dst.size() {
                 dst.copy_from(&frame.bytes[..bytes]);
@@ -1390,5 +1397,28 @@ mod tests {
             });
         }
         assert_eq!(target, source);
+    }
+
+    #[test]
+    fn framebuffer_copy_direct_padded_stride_preserves_padding() {
+        let source = [1, 2, 3, 4, 0xaa, 0xbb, 5, 6, 7, 8, 0xcc, 0xdd];
+        let mut target = [0xee; 12];
+        {
+            let framebuffer = GpuDisplayFramebuffer::new(
+                VolatileSlice::new(&mut target),
+                6,
+                4,
+                DRM_FORMAT_XRGB8888,
+            );
+            framebuffer.copy_from_frame(&ScanoutFrame {
+                bytes: &source,
+                stride: 6,
+                width: 1,
+                height: 2,
+                fourcc: DRM_FORMAT_ARGB8888,
+                damage: Damage::Full,
+            });
+        }
+        assert_eq!(target, [1, 2, 3, 4, 0xee, 0xee, 5, 6, 7, 8, 0xee, 0xee]);
     }
 }
