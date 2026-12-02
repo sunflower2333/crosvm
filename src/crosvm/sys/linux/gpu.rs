@@ -168,11 +168,30 @@ pub fn create_gpu_device(
                 "GFXSTREAM_POOL_HOST_MB",
                 gpu_params.gfx_host_pre_alloc_mb.unwrap_or(64).to_string(),
             );
+        } else {
+            env::remove_var("GFXSTREAM_POOL_HOST_MB");
         }
         if gpu_params.gunyah_pvm == Some(true) {
             // Gunyah SHARE mappings are permanent and cannot be re-pointed, so the RingBlob
             // backing must be pinned (never freed/recycled). Only Qualcomm/Gunyah needs this.
             env::set_var("GFXSTREAM_GUNYAH_PIN_RINGBLOB", "1");
+        } else {
+            env::remove_var("GFXSTREAM_GUNYAH_PIN_RINGBLOB");
+        }
+    } else {
+        // A reused launcher environment can carry gfxstream-only policy into virglrenderer or a
+        // later launch with different GPU parameters. Clear all such knobs before that backend
+        // starts so stale quota, pool ownership, or RingBlob lifetime cannot affect it.
+        for name in [
+            "GFXSTREAM_POOL_BLOB_MAX_KB",
+            "GFXSTREAM_VRAM_LIMIT_MB",
+            "GFXSTREAM_VRAM_BUDGET_MB",
+            "GFXSTREAM_VRAM_FOLIO_THRESHOLD_KB",
+            "GFXSTREAM_VRAM_EXCEED_POLICY",
+            "GFXSTREAM_POOL_HOST_MB",
+            "GFXSTREAM_GUNYAH_PIN_RINGBLOB",
+        ] {
+            env::remove_var(name);
         }
     }
 
