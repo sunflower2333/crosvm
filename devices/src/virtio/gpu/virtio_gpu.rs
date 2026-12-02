@@ -114,6 +114,14 @@ fn is_single_plane_8888_rgb(format: u32) -> bool {
     )
 }
 
+/// The guest-pool scanout path already receives the producer layout through
+/// SET_SCANOUT_BLOB. Keep the explicit FourCC at the copy edge and avoid a
+/// renderer query for every flush; legacy callers without blob metadata retain
+/// the historical red-first fallback.
+fn guest_pool_scanout_fourcc(scanout_fourcc: Option<u32>) -> u32 {
+    scanout_fourcc.unwrap_or(DRM_FORMAT_ABGR8888)
+}
+
 /// Falling back to the CPU copy path costs a full-frame copy on every present, and every way
 /// into it used to be silent. Say why, once, so a display backend that quietly refuses the
 /// import is visible instead of just slow.
@@ -778,10 +786,9 @@ impl VirtioGpuScanout {
                 stride: src_stride as u32,
                 width: self.width,
                 height: self.height,
-                fourcc: resource
-                    .scanout_data
-                    .map(|d| d.drm_format.0)
-                    .unwrap_or(DRM_FORMAT_ABGR8888),
+                fourcc: guest_pool_scanout_fourcc(
+                    resource.scanout_data.map(|d| d.drm_format.0),
+                ),
                 damage: Damage::Full,
             };
             if matches!(
@@ -2824,5 +2831,17 @@ mod tests {
     fn pool_offset_wire_conversion_rejects_truncation() {
         assert_eq!(pool_offset_to_wire(u32::MAX as u64), Some(u32::MAX));
         assert_eq!(pool_offset_to_wire(u32::MAX as u64 + 1), None);
+    }
+
+    #[test]
+    fn guest_pool_scanout_fourcc_prefers_blob_metadata() {
+        assert_eq!(
+            guest_pool_scanout_fourcc(Some(DRM_FORMAT_XRGB8888)),
+            DRM_FORMAT_XRGB8888
+        );
+        assert_eq!(
+            guest_pool_scanout_fourcc(None),
+            DRM_FORMAT_ABGR8888
+        );
     }
 }
