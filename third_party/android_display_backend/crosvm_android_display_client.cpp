@@ -1719,7 +1719,10 @@ private:
     // Keep enough slots to cover transient GPU work while retaining the
     // bounded queue and the existing drop-on-full behavior.
     static constexpr uint32_t kAsyncInFlightSlotCount = 6;
-    static constexpr size_t kTargetCacheCap = 8;
+    // BufferQueue normally recycles three or four AHBs. Keeping four cached imports bounds the
+    // target backing at about 88 MiB for a 3040x1904 RGBA surface, leaving headroom for DWM's
+    // swapchain and guest resources. Cache overflow still drains before rebuilding.
+    static constexpr size_t kTargetCacheCap = 4;
     bool mAsyncBlitEnabled = false;
     bool mAsyncAcquireImportSupported = false;
     bool mSyncFdImportable = false;
@@ -2561,6 +2564,11 @@ private:
 
 class SinkANativeWindow_Buffer {
 public:
+    bool configured(uint32_t width, uint32_t height, int format) const {
+        return mBuffer.bits != nullptr && mBuffer.width == static_cast<int32_t>(width) &&
+                mBuffer.height == static_cast<int32_t>(height) && mBuffer.format == format;
+    }
+
     Result<void> configure(uint32_t width, uint32_t height, int format) {
         // kFormat is RGBA_8888 (see AndroidDisplaySurface::kFormat for why we no longer use BGRA).
         if (format != HAL_PIXEL_FORMAT_RGBA_8888) {
@@ -2821,8 +2829,13 @@ public:
         // frames of the new size get scaled into stale-geometry buffers (squashed display).
         mNativeSurfaceNeedsConfiguring = true;
 
-        if (auto ret = mSinkBuffer.configure(width, height, kFormat); !ret.ok()) {
-            return Error() << "Failed to configure sink buffer: " << ret.error();
+        // The sink is needed only while the native Surface is detached. Avoid allocating a second
+        // full-size CPU frame while the native producer owns the display buffers. `lock()` lazily
+        // configures it when a background CPU producer actually needs the fallback.
+        if (!mNativeSurface && !mSinkBuffer.configured(width, height, kFormat)) {
+            if (auto ret = mSinkBuffer.configure(width, height, kFormat); !ret.ok()) {
+                return Error() << "Failed to configure sink buffer: " << ret.error();
+            }
         }
         if (mPreRotate) {
             if (!mCursorImage.configure(width, height))
@@ -2990,6 +3003,17 @@ public:
         if (surface == nullptr) {
             // Surface not currently available but not necessarily an error
             // if, for example, the VmLauncherApp is not in the foreground.
+            if (!mRequestedSurfaceDimensions ||
+                    !mSinkBuffer.configured(mRequestedSurfaceDimensions->width,
+                            mRequestedSurfaceDimensions->height, kFormat)) {
+                if (!mRequestedSurfaceDimensions) {
+                    return Error() << "CPU fallback dimensions unavailable";
+                }
+                if (auto ret = mSinkBuffer.configure(mRequestedSurfaceDimensions->width,
+                        mRequestedSurfaceDimensions->height, kFormat); !ret.ok()) {
+                    return Error() << "Failed to configure sink buffer: " << ret.error();
+                }
+            }
             *out_buffer = mSinkBuffer;
             mCpuProducerLocked = true;
             return {};
