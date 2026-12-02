@@ -809,7 +809,7 @@ fn pool_specs() -> Vec<PoolSpec> {
         let prealloc = std::env::var(format!("DROIDVM_TEST_POOL{}_PREALLOC_MB", suffix))
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .map(|v| v << 20)
+            .and_then(|v| v.checked_mul(1 << 20))
             .unwrap_or(size);
         out.push(PoolSpec {
             name: if suffix.is_empty() { "test" } else { "test_2" },
@@ -2640,6 +2640,9 @@ mod tests {
         ] {
             std::env::set_var(var, mb);
         }
+        // An overflowing test-pool preallocation must fall back to the pool size instead of
+        // wrapping into a smaller byte count.
+        std::env::set_var("DROIDVM_TEST_POOL_PREALLOC_MB", u64::MAX.to_string());
 
         let specs = pool_specs();
         let names: Vec<&str> = specs.iter().map(|p| p.name).collect();
@@ -2674,6 +2677,9 @@ mod tests {
         // Guest-owned, so it is additive to `--mem`, like gpu_guest.
         assert!(!media_guest.consume_system_mem);
 
+        let test_pool = specs.iter().find(|p| p.name == "test").unwrap();
+        assert_eq!(test_pool.prealloc, test_pool.size);
+
         // The host pool is inside `--mem`; the guest pool is not. Rounded to the 2 MiB folio the
         // share path backs a pool in, which both of these already are.
         let expected_host_bytes = (16 + 8 + 8 + 256) << 20;
@@ -2688,6 +2694,7 @@ mod tests {
             "NCTX_DRM2KGSL_POOL_MB",
             "NCTX_VENUS_POOL_MB",
             "DROIDVM_TEST_POOL_MB",
+            "DROIDVM_TEST_POOL_PREALLOC_MB",
         ] {
             std::env::remove_var(var);
         }
