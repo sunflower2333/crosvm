@@ -718,6 +718,36 @@ impl VirtioGpuScanout {
                     return Err(ErrUnspec);
                 }
             }
+            let source_fourcc = resource
+                .scanout_data
+                .map(|d| d.drm_format.0)
+                .unwrap_or(DRM_FORMAT_ABGR8888);
+            // A contiguous guest-pool run is already a complete source frame. Present it
+            // directly so the common path does not first copy the entire frame into staging and
+            // then copy it again into the dequeued Android buffer. Fragmented runs retain the
+            // gather below, which preserves the existing row/offset validation.
+            if segs.len() == 1 {
+                let (ptr, len) = segs[0];
+                // SAFETY: pool pointers are resolved from VM-lifetime memory when the resource is
+                // created and the range was bounded above by the blob's declared layout.
+                let source = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                let frame = ScanoutFrame {
+                    bytes: &source[src_offset.min(source.len())..],
+                    stride: src_stride as u32,
+                    width: self.width,
+                    height: self.height,
+                    fourcc: source_fourcc,
+                    damage: Damage::Full,
+                };
+                if matches!(
+                    display.present_frame(surface_id, &frame),
+                    PresentOutcome::NoFramebuffer
+                ) {
+                    note_flush_route("pool: no framebuffer for the surface");
+                    return Err(ErrUnspec);
+                }
+                return Ok(OkNoData);
+            }
             let mut off = 0usize;
             for &(ptr, len) in segs {
                 // SAFETY: (ptr, len) is a subrange of the VM-lifetime pool memory, validated when
@@ -778,10 +808,7 @@ impl VirtioGpuScanout {
                 stride: src_stride as u32,
                 width: self.width,
                 height: self.height,
-                fourcc: resource
-                    .scanout_data
-                    .map(|d| d.drm_format.0)
-                    .unwrap_or(DRM_FORMAT_ABGR8888),
+                fourcc: source_fourcc,
                 damage: Damage::Full,
             };
             if matches!(
