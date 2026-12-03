@@ -1630,6 +1630,21 @@ impl Worker {
                 }
             }
 
+            if ctrl_available
+                && self
+                    .state
+                    .process_queue(&activation_resources.mem, &activation_resources.ctrl_queue)
+            {
+                signal_used_ctrl = true;
+            }
+
+            // Complete control-queue responses before servicing the display
+            // descriptor. Native Present/WAIT_RELEASE responses wake the
+            // guest's flip worker, and the display service can perform an
+            // Android transaction or fence wait. Handling that work first
+            // otherwise leaves the guest response behind the display path for
+            // an entire vblank, which shows up as the long tail between
+            // WDDM's queue kick and its response completion.
             if display_available {
                 match self.state.process_display() {
                     ProcessDisplayResult::CloseRequested => {
@@ -1641,14 +1656,6 @@ impl Worker {
                     }
                     ProcessDisplayResult::Success => (),
                 };
-            }
-
-            if ctrl_available
-                && self
-                    .state
-                    .process_queue(&activation_resources.mem, &activation_resources.ctrl_queue)
-            {
-                signal_used_ctrl = true;
             }
 
             // Process the entire control queue before the resource bridge in case a resource is
