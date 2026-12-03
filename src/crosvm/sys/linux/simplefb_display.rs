@@ -983,12 +983,19 @@ fn simplefb_display_loop(
     let frame_duration = tick_duration(params.poll_hz);
     let guest_addr = GuestAddress(params.addr);
     let fb_size = (params.stride as usize) * (params.height as usize);
-    // Persists across ticks and therefore always holds the last full frame handed to the sink,
-    // which is what lets a tick copy only the bands that moved and still present a whole picture.
-    let mut read_buf = vec![0u8; fb_size];
     let mut watcher = FramebufferWatcher::new(params);
     let mut no_framebuffer: u64 = 0;
     let debug = SimplefbDebug::from_env(unconditional_present_is_cheap);
+    // The Android GPU transport defaults to blind flips, where the sink reads the guest pages
+    // directly and no host-side frame copy is needed. Keep the full-frame fallback buffer lazy so
+    // a 3040x1904x4 framebuffer does not reserve another ~23 MiB unless CPU presentation,
+    // change detection, or an explicit diagnostic dump actually needs it. A failed GPU blit
+    // allocates it below before switching to the CPU path.
+    let mut read_buf = if matches!(&transport, Transport::Cpu) || !debug.gpu_always_flip {
+        Some(vec![0u8; fb_size])
+    } else {
+        None
+    };
 
     loop {
         let frame_start = Instant::now();
@@ -1070,7 +1077,8 @@ fn simplefb_display_loop(
         // the dump describes the decision as it stands rather than after it has been remade. It
         // also runs on the ticks that end early, which is where a missed update would be hiding.
         if let Some(prefix) = dump_prefix {
-            dump_watcher_state(prefix, &watcher, params, &read_buf, fb);
+            let read_buf = read_buf.get_or_insert_with(|| vec![0u8; fb_size]);
+            dump_watcher_state(prefix, &watcher, params, read_buf, fb);
         }
 
         // The whole watcher, skipped. The sink is handed the same pages every tick and works out
@@ -1106,6 +1114,7 @@ fn simplefb_display_loop(
                 // Nothing has maintained `read_buf` or the hashes while this path was running, so
                 // both describe a frame from before the switch -- or no frame at all. The CPU
                 // path's very first pass has to copy and present everything.
+                read_buf.get_or_insert_with(|| vec![0u8; fb_size]);
                 watcher.invalidate();
                 watcher.pending_present = false;
             }
@@ -1125,7 +1134,9 @@ fn simplefb_display_loop(
             // hashes. `last_changed_at` has to keep moving because the moment somebody wants to
             // know which screen is alive is the moment before they attach to one.
             if watcher.liveness_due() {
-                watcher.liveness_pass(fb, &mut read_buf);
+                if let Some(read_buf) = read_buf.as_mut() {
+                    watcher.liveness_pass(fb, read_buf);
+                }
             }
             let elapsed = frame_start.elapsed();
             if elapsed < frame_duration {
@@ -1134,7 +1145,13 @@ fn simplefb_display_loop(
             continue;
         }
 
-        if watcher.sync(fb, &mut read_buf, debug.no_skip) {
+        // A missing buffer is only possible for the blind GPU path, which has already continued
+        // above. Keep this guard explicit so a future transport/debug switch cannot turn a failed
+        // allocation into an accidental CPU present with uninitialised bytes.
+        let Some(frame_buf) = read_buf.as_mut() else {
+            continue;
+        };
+        if watcher.sync(fb, frame_buf, debug.no_skip) {
             watcher.pending_present = true;
         }
         if !watcher.pending_present {
@@ -1190,7 +1207,7 @@ fn simplefb_display_loop(
                 // as well would give back a memcpy of host memory in exchange for a class of
                 // stale-region bug that reports nothing when it happens.
                 let frame = ScanoutFrame {
-                    bytes: &read_buf,
+                    bytes: frame_buf,
                     stride: params.stride,
                     width: params.width,
                     height: params.height,
@@ -1233,6 +1250,7 @@ fn simplefb_display_loop(
         if let Some(import_id) = blit_failed {
             display.release_import(import_id, surface_id);
             transport = Transport::Cpu;
+            read_buf.get_or_insert_with(|| vec![0u8; fb_size]);
         }
 
         let elapsed = frame_start.elapsed();
