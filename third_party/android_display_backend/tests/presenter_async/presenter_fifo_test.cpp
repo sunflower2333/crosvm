@@ -9,9 +9,11 @@ int main(int argc, char** argv) {
     auto& api = SurfaceControl::GetInstance();
     api.open = true;
     const bool unavailable = argc > 1 && std::strcmp(argv[1], "unavailable") == 0;
+    const bool disabled = argc > 1 && std::strcmp(argv[1], "disable") == 0;
     api.backPressureAvailable = !unavailable;
     ANativeWindow window;
-    auto presenter = android_display::SurfaceBufferPresenter::create(&window, "scanout", 1);
+    auto presenter = android_display::SurfaceBufferPresenter::create(
+            &window, "scanout", 1, false, false, !disabled);
     assert(presenter);
     AHardwareBuffer first{1, 0}, second{2, 0}, third{3, 0}, fourth{4, 0};
     // Transaction allocation failure must leave the next valid present able
@@ -30,7 +32,7 @@ int main(int argc, char** argv) {
         }));
     }
     assert(!a->reusable() && !b->reusable() && !c->reusable());
-    if (unavailable) {
+    if (unavailable || disabled) {
         assert(api.latchFrame() == 3 && api.droppedFrames == 2);
         assert(api.pressureTransactions == 0);
     } else {
@@ -54,7 +56,7 @@ int main(int argc, char** argv) {
         }));
     }
     assert(api.latchFrame() == 4);
-    assert(api.pressureTransactions == (unavailable ? 0u : 1u));
+    assert(api.pressureTransactions == (unavailable || disabled ? 0u : 1u));
     assert(presenter->requestDetach());
     assert(!b->reusable() && !c->reusable() && !d->reusable());
     api.releaseBuffer(&second);
@@ -62,5 +64,6 @@ int main(int argc, char** argv) {
     api.releaseBuffer(&fourth);
     assert(b->reusable() && c->reusable() && d->reusable());
     std::puts(unavailable ? "PASS optional API absence retains existing behavior" :
+        disabled ? "PASS explicit backpressure opt-out drops queued frames" :
         "PASS queued scanout FIFO, bounded admission, real release, and detach");
 }

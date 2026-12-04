@@ -131,6 +131,18 @@ bool envFlagEnabled(const char* name, bool defaultValue) {
     return defaultValue;
 }
 
+bool directSurfaceBackPressureEnabled() {
+    static const bool enabled = [] {
+        const bool disabled = envFlagEnabled(
+                "CROSVM_ANDROID_DISPLAY_DISABLE_BACKPRESSURE", false);
+        LOG(INFO) << "Android display SurfaceControl backpressure "
+                  << (disabled ? "disabled" : "enabled")
+                  << " (CROSVM_ANDROID_DISPLAY_DISABLE_BACKPRESSURE)";
+        return !disabled;
+    }();
+    return enabled;
+}
+
 bool isSurfaceUnavailableStatus(int status) {
     // BufferQueue reports an abandoned producer as DEAD_OBJECT, whose status_t value is
     // -EPIPE. This is the normal result when the app process or its SurfaceView is recreated.
@@ -3364,7 +3376,8 @@ public:
             mDirectPresenter.reset();
             mDirectPresenter = android_display::SurfaceBufferPresenter::create(
                     mNativeSurface->get(), mName.c_str(), mNativeSurfaceGeneration,
-                    /* forcePreviousFence = */ false, /* opaque = */ true);
+                    /* forcePreviousFence = */ false, /* opaque = */ true,
+                    directSurfaceBackPressureEnabled());
             mDirectPresenterGeneration = mNativeSurfaceGeneration;
             resetDisplayTimingLocked();
         }

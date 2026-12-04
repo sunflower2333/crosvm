@@ -92,7 +92,8 @@ private:
 class SurfaceBufferPresenter {
 public:
     static std::unique_ptr<SurfaceBufferPresenter> create(ANativeWindow* window,
-            const char* name, uint64_t generation, bool forcePreviousFence = false, bool opaque = false) {
+            const char* name, uint64_t generation, bool forcePreviousFence = false, bool opaque = false,
+            bool enableBackPressure = true) {
         auto& api = SurfaceControl::GetInstance();
         if (!window || !api.HasPreviousReleaseFence()) return nullptr;
         if (opaque && !api.HasBufferTransparency()) return nullptr;
@@ -100,7 +101,8 @@ public:
         if (!surface) return nullptr;
         return std::unique_ptr<SurfaceBufferPresenter>(new SurfaceBufferPresenter(
                 surface, generation, !forcePreviousFence && api.HasBufferReleaseCallback(),
-                ANativeWindow_getWidth(window), ANativeWindow_getHeight(window), opaque));
+                ANativeWindow_getWidth(window), ANativeWindow_getHeight(window), opaque,
+                enableBackPressure));
     }
 
     ~SurfaceBufferPresenter() { detach(); }
@@ -212,7 +214,7 @@ public:
         // Configure each new layer in its first valid buffer transaction. The
         // existing three-ticket bound and real consumer fences still govern
         // admission/reuse; this flag never establishes buffer release.
-        if (!mBackPressureEnabled && api.HasBackPressure()) {
+        if (mEnableBackPressure && !mBackPressureEnabled && api.HasBackPressure()) {
             api.SetEnableBackPressure(transaction, mSurface.get(), true);
             mBackPressureEnabled = true;
         }
@@ -308,11 +310,11 @@ private:
         uint64_t enqueuedNs;
     };
     SurfaceBufferPresenter(ASurfaceControl* surface, uint64_t generation, bool bufferCallback,
-                           int32_t width, int32_t height, bool opaque)
+                           int32_t width, int32_t height, bool opaque, bool enableBackPressure)
         : mSurface(surface, [](ASurfaceControl* p) {
             SurfaceControl::GetInstance().ASurfaceControl_release(p);
         }), mGeneration(generation), mBufferCallback(bufferCallback), mWidth(width), mHeight(height),
-          mOpaque(opaque) {}
+          mOpaque(opaque), mEnableBackPressure(enableBackPressure) {}
 
     static void onBufferRelease(void* opaque, int fence) {
         std::unique_ptr<Callback> callback(static_cast<Callback*>(opaque));
@@ -368,6 +370,7 @@ private:
     const int32_t mWidth;
     const int32_t mHeight;
     const bool mOpaque;
+    const bool mEnableBackPressure;
     bool mBackPressureEnabled = false;
     uint32_t mFrameRate = 0;
     std::optional<ScanoutPresentationGeometry> mGeometry;

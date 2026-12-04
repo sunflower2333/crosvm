@@ -33,7 +33,8 @@ with tempfile.TemporaryDirectory(prefix='.fifo-', dir=here) as tmp:
     (a.out/'compile.stdout').write_text(compile_result.stdout)
     (a.out/'compile.stderr').write_text(compile_result.stderr)
     assert compile_result.returncode == 0, compile_result.stderr
-    for name, args in [('fifo', []), ('unavailable', ['unavailable'])]:
+    for name, args in [('fifo', []), ('unavailable', ['unavailable']),
+                       ('disable', ['disable'])]:
         r = subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=10,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
         (a.out/(name+'.stdout')).write_text(r.stdout)
