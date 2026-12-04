@@ -164,6 +164,12 @@ RuntimeFlipFailureStage configuredRuntimeFlipFailureStage() {
     return stage;
 }
 
+// `VulkanDisplayBridge::blit` uses -1 for a completed synchronous blit that
+// has no completion fd. Keep a separate value for a non-blocking display drop
+// so the caller cancels the dequeued BufferQueue slot instead of queueing a
+// buffer that was never written.
+constexpr int kDisplayBlitDropped = -2;
+
 const char* runtimeFlipFailureStageName(RuntimeFlipFailureStage stage) {
     switch (stage) {
         case RuntimeFlipFailureStage::kDequeue:
@@ -528,7 +534,8 @@ public:
     Result<int> blit(int64_t importId, AHardwareBuffer* targetAhb, int acquireFenceFd = -1,
                      bool allowFaultInjection = false,
                      const NativeBltRegion* regions = nullptr, uint32_t regionCount = 0,
-                     uint32_t targetWidth = 0, uint32_t targetHeight = 0) {
+                     uint32_t targetWidth = 0, uint32_t targetHeight = 0,
+                     bool dropIfBusy = false) {
         ScopedTrace trace("crosvm_display.blit");
         ATRACE_INT64("crosvm_display.frame_id", static_cast<int64_t>(++mFrameSequence));
         // An early error must preserve the dequeued buffer's release dependency before flip()
@@ -568,7 +575,30 @@ public:
 
         const size_t slotIndex = mNextInFlightSlot++ % mInFlightSlots.size();
         InFlightSlot& slot = mInFlightSlots[slotIndex];
-        if (auto ret = reclaimSlot(slot, preserveTarget ? 1000000000ULL : UINT64_MAX); !ret.ok()) return ret.error();
+        // A display flip must remain a drop-on-full producer.  Waiting here with
+        // UINT64_MAX turns a busy Vulkan slot into a guest-side frame pacing
+        // point even though the dequeued BufferQueue buffer can still be
+        // cancelled safely.  Native Blt keeps its bounded one-second wait
+        // because its caller has an explicit completion contract.
+        if (dropIfBusy && !preserveTarget) {
+            auto ready = tryReclaimSlot(slot);
+            if (!ready.ok()) return ready.error();
+            if (!*ready) {
+                // No source or target image has been touched yet.  The release
+                // fence belongs to the dequeued target and may be closed when
+                // the caller cancels that buffer (the timeout path below does
+                // the same), so do not let the error guard turn a drop into a
+                // blocking poll.
+                if (acquireFenceFd >= 0) {
+                    close(acquireFenceFd);
+                    acquireFenceFd = -1;
+                    acquireFenceGuard.Disable();
+                }
+                return kDisplayBlitDropped;
+            }
+        }
+        if (auto ret = reclaimSlot(slot, preserveTarget ? 1000000000ULL : UINT64_MAX); !ret.ok())
+            return ret.error();
 
         const bool injectSubmitFailure =
                 allowFaultInjection && injectRuntimeFlipFailure(RuntimeFlipFailureStage::kSubmit);
@@ -1019,6 +1049,20 @@ private:
             slot.acquireSemaphore = VK_NULL_HANDLE;
         }
         return {};
+    }
+
+    // Poll one display slot without waiting.  A timeout is a normal
+    // back-pressure result; Vulkan/device errors remain fatal to the current
+    // flip and are reported to the caller.
+    Result<bool> tryReclaimSlot(InFlightSlot& slot) {
+        if (!slot.inFlight) return true;
+        const VkResult result = mWaitForFences(mDevice, 1, &slot.fence, VK_TRUE, 0);
+        if (result == VK_TIMEOUT) return false;
+        if (result != VK_SUCCESS) {
+            return Error() << "Failed to poll display in-flight slot: " << result;
+        }
+        if (auto ret = reclaimSlot(slot, 0); !ret.ok()) return ret.error();
+        return true;
     }
 
     void reclaimSlotAfterDeviceIdle(InFlightSlot& slot) {
@@ -3130,11 +3174,24 @@ public:
             ANativeWindow_cancelBuffer(anw, buffer, -1);
             return Error() << "Failed to get display target AHardwareBuffer";
         }
-        auto completion = bridge.blit(importId, targetAhb, acquireFenceFd, allowFaultInjection);
+        auto completion = bridge.blit(importId, targetAhb, acquireFenceFd, allowFaultInjection,
+                                      nullptr, 0, 0, 0, true);
         if (!completion.ok()) {
             // blit() owns acquireFenceFd on every return path, so do not close it here.
             ANativeWindow_cancelBuffer(anw, buffer, -1);
             return Error() << "Failed to blit into dequeued display buffer: " << completion.error();
+        }
+        if (*completion == kDisplayBlitDropped) {
+            // The Vulkan slot was still busy and no command touched this
+            // target. Return it immediately so the display path keeps making
+            // progress without pacing the guest on the in-flight fence.
+            ANativeWindow_cancelBuffer(anw, buffer, -1);
+            const uint64_t dropped = ++mDroppedFlips;
+            if ((dropped & 63) == 1) {
+                LOG(INFO) << "display surface " << mName << " dropped " << dropped
+                          << " flip(s) so far: Vulkan in-flight slot busy";
+            }
+            return -1;
         }
         int targetCompletionFd = *completion;
         int sourceCompletionFd = -1;
