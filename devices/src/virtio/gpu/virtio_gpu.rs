@@ -3007,11 +3007,13 @@ impl VirtioGpu {
         );
         resource.format_fourcc = virtio_format_fourcc(resource_create_3d.format);
         if let Some(fourcc) = resource.format_fourcc {
-            base::info!(
-                "GPU-RESOURCE-FORMAT: res={} {}x{} virtio={} fourcc={:#x}",
-                resource_id, resource.width, resource.height,
-                resource_create_3d.format, fourcc,
-            );
+            if gpu_diag_enabled() {
+                base::info!(
+                    "GPU-RESOURCE-FORMAT: res={} {}x{} virtio={} fourcc={:#x}",
+                    resource_id, resource.width, resource.height,
+                    resource_create_3d.format, fourcc,
+                );
+            }
         }
 
         // Rely on rutabaga to check for duplicate resource ids.
