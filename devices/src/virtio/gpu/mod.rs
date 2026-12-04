@@ -1638,26 +1638,6 @@ impl Worker {
                 signal_used_ctrl = true;
             }
 
-            // Complete control-queue responses before servicing the display
-            // descriptor. Native Present/WAIT_RELEASE responses wake the
-            // guest's flip worker, and the display service can perform an
-            // Android transaction or fence wait. Handling that work first
-            // otherwise leaves the guest response behind the display path for
-            // an entire vblank, which shows up as the long tail between
-            // WDDM's queue kick and its response completion.
-            if display_available {
-                match self.state.process_display() {
-                    ProcessDisplayResult::CloseRequested => {
-                        let _ = self.exit_evt_wrtube.send::<VmEventType>(&VmEventType::Exit);
-                    }
-                    ProcessDisplayResult::Error(_e) => {
-                        base::error!("Display processing failed, disabling display event handler.");
-                        event_manager.delete(WorkerToken::Display);
-                    }
-                    ProcessDisplayResult::Success => (),
-                };
-            }
-
             // Process the entire control queue before the resource bridge in case a resource is
             // created or destroyed by the control queue. Processing the resource bridge first may
             // lead to a race condition.
@@ -1684,6 +1664,21 @@ impl Worker {
 
             if signal_used_cursor {
                 activation_resources.cursor_queue.signal_used();
+            }
+
+            // Publish the queue interrupts before display processing, which can block in the
+            // backend. Adding a descriptor to the used ring alone does not wake a waiting guest.
+            if display_available {
+                match self.state.process_display() {
+                    ProcessDisplayResult::CloseRequested => {
+                        let _ = self.exit_evt_wrtube.send::<VmEventType>(&VmEventType::Exit);
+                    }
+                    ProcessDisplayResult::Error(_e) => {
+                        base::error!("Display processing failed, disabling display event handler.");
+                        event_manager.delete(WorkerToken::Display);
+                    }
+                    ProcessDisplayResult::Success => (),
+                };
             }
 
             if needs_config_interrupt {
